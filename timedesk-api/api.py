@@ -4,6 +4,11 @@ Two listeners, both on localhost only:
 - 8080, admin: reached only by Timelapse Admin through the Workers VPC service. Lists devices and queues changes.
 - 8081, check-in: the tunnel's public hostname points here. TimeDesk Host PCs collect their queued change, signed with
   the device key the TimeDesk server already holds, so only the PC itself can read it.
+
+Updates: each check-in also reports the PC's release, whether it is a Host, and its last update result. Staff pick the
+release in Timelapse Admin (PUT /rollout): one for everyone, and optionally a newer one for chosen test PCs. A PC that
+runs something else is told to update and where the signed manifest is, in the timedesk-releases R2 bucket. The PC checks
+the manifest's signature itself, so this API can only point PCs at releases Timelapse signed.
 """
 
 import base64
@@ -21,8 +26,14 @@ from nacl.signing import VerifyKey
 
 PEERS = os.environ.get("TIMEDESK_PEERS", "file:/opt/rustdesk/data/db_v2.sqlite3?mode=ro")
 STATE = os.environ.get("TIMEDESK_STATE", "/var/lib/timedesk-api/commands.sqlite3")
+RELEASES_URL = os.environ.get("TIMEDESK_RELEASES_URL", "https://timedesk-updates.timelapsesoftware.com").rstrip("/")
 CLOCK_WINDOW = 300
 ID_RE = re.compile(r"^[a-zA-Z][\w-]{5,15}$")
+# Same rule as the PC (src/updater/timedesk.rs is_release_label).
+RELEASE_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+FLAVORS = ("client", "host")
+UPDATE_STATUSES = ("error", "installing", "updated", "failed", "rolled_back")
+MAX_TEST_DEVICES = 50
 
 
 def password_ok(p):
@@ -56,6 +67,99 @@ def init_state():
                 done_at INTEGER
             )"""
         )
+        con.execute(
+            """CREATE TABLE IF NOT EXISTS device_version (
+                device_id TEXT PRIMARY KEY,
+                release TEXT NOT NULL,
+                flavor TEXT NOT NULL,
+                auto_update INTEGER NOT NULL,
+                update_release TEXT,
+                update_status TEXT,
+                update_error TEXT,
+                update_at INTEGER,
+                seen_at INTEGER NOT NULL
+            )"""
+        )
+        con.execute(
+            """CREATE TABLE IF NOT EXISTS rollout (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                stable TEXT,
+                test TEXT,
+                test_devices TEXT NOT NULL DEFAULT '[]',
+                updated_by TEXT,
+                updated_at INTEGER
+            )"""
+        )
+        con.execute("INSERT OR IGNORE INTO rollout (id) VALUES (1)")
+
+
+def get_rollout(con):
+    r = con.execute("SELECT * FROM rollout WHERE id = 1").fetchone()
+    return {
+        "stable": r["stable"],
+        "test": r["test"],
+        "test_devices": json.loads(r["test_devices"] or "[]"),
+        "updated_by": r["updated_by"],
+        "updated_at": r["updated_at"],
+    }
+
+
+def target_release(rollout, device):
+    """The release this device should run, or None to leave it alone."""
+    if rollout["test"] and device in rollout["test_devices"]:
+        return rollout["test"]
+    return rollout["stable"]
+
+
+def update_offer(rollout, device, release, auto_update):
+    target = target_release(rollout, device)
+    if not auto_update or not target or target == release:
+        return None
+    return {"release": target, "manifest_url": f"{RELEASES_URL}/{target}/manifest.json"}
+
+
+def save_version(con, device, data, now):
+    """Keeps what a check-in says about the PC's release. Older TimeDesk builds don't send it."""
+    release = str(data.get("release") or "")
+    flavor = str(data.get("flavor") or "")
+    if not RELEASE_RE.match(release) or flavor not in FLAVORS:
+        return None
+    u = data.get("update") if isinstance(data.get("update"), dict) else {}
+    status = str(u.get("status") or "")
+    u_release = str(u.get("release") or "")
+    if status not in UPDATE_STATUSES or not RELEASE_RE.match(u_release):
+        status, u_release = None, None
+    at = u.get("at") if status and isinstance(u.get("at"), int) else None
+    con.execute(
+        """INSERT INTO device_version VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(device_id) DO UPDATE SET release = excluded.release, flavor = excluded.flavor,
+             auto_update = excluded.auto_update, update_release = excluded.update_release,
+             update_status = excluded.update_status, update_error = excluded.update_error,
+             update_at = excluded.update_at, seen_at = excluded.seen_at""",
+        (device, release, flavor, 1 if data.get("auto_update") is True else 0, u_release, status,
+         str(u.get("error") or "")[:300] if status else None, at, now),
+    )
+    return release
+
+
+def device_versions():
+    with state() as con:
+        rows = con.execute("SELECT * FROM device_version").fetchall()
+    return {
+        r["device_id"]: {
+            "release": r["release"],
+            "flavor": r["flavor"],
+            "auto_update": bool(r["auto_update"]),
+            "update": {
+                "release": r["update_release"],
+                "status": r["update_status"],
+                "error": r["update_error"],
+                "at": r["update_at"],
+            } if r["update_status"] else None,
+            "seen_at": r["seen_at"],
+        }
+        for r in rows
+    }
 
 
 def latest_commands():
@@ -103,6 +207,10 @@ class Handler(BaseHTTPRequestHandler):
 
 class Admin(Handler):
     def do_GET(self):
+        if self.path == "/rollout":
+            with state() as con:
+                rollout = get_rollout(con)
+            return self.reply(200, {**rollout, "releases_url": RELEASES_URL})
         if self.path != "/devices":
             return self.reply(404, {"error": "not found"})
         con = peers()
@@ -111,10 +219,42 @@ class Admin(Handler):
         finally:
             con.close()
         commands = latest_commands()
+        versions = device_versions()
         self.reply(200, [
-            {"id": r[0], "created_at": r[1], "ip": json.loads(r[2] or "{}").get("ip"), "command": commands.get(r[0])}
+            {"id": r[0], "created_at": r[1], "ip": json.loads(r[2] or "{}").get("ip"), "command": commands.get(r[0]),
+             "version": versions.get(r[0])}
             for r in rows
         ])
+
+    def do_PUT(self):
+        data = self.body()
+        if self.path != "/rollout" or data is None:
+            return self.reply(404 if self.path != "/rollout" else 400, {"error": "bad request"})
+        changes = {}
+        for key in ("stable", "test"):
+            if key in data:
+                value = (data.get(key) or "").strip() or None
+                if value and not RELEASE_RE.match(value):
+                    return self.reply(400, {"error": "A release is letters, digits, dots and dashes, like 2026.12.01"})
+                changes[key] = value
+        if "test_devices" in data:
+            devices = data.get("test_devices")
+            if not isinstance(devices, list) or len(devices) > MAX_TEST_DEVICES or not all(
+                isinstance(d, str) and ID_RE.match(d) for d in devices
+            ):
+                return self.reply(400, {"error": f"Test PCs must be a list of up to {MAX_TEST_DEVICES} TimeDesk IDs"})
+            changes["test_devices"] = json.dumps(sorted(set(devices)))
+        if not changes:
+            return self.reply(400, {"error": "Nothing to change"})
+        changes["updated_by"] = str(data.get("by") or "")[:200]
+        changes["updated_at"] = int(time.time())
+        with state() as con:
+            con.execute(
+                "UPDATE rollout SET " + ", ".join(f"{k} = ?" for k in changes) + " WHERE id = 1",
+                tuple(changes.values()),
+            )
+            rollout = get_rollout(con)
+        self.reply(200, {**rollout, "releases_url": RELEASES_URL})
 
     def do_POST(self):
         m = re.fullmatch(r"/devices/([^/]+)/command", self.path)
@@ -198,10 +338,12 @@ class Checkin(Handler):
                 "SELECT * FROM command WHERE status = 'pending' AND (device_id = ? OR new_id = ?) ORDER BY created_at DESC LIMIT 1",
                 (device, device),
             ).fetchone()
+            release = save_version(st, device, data, now)
+            offer = update_offer(get_rollout(st), device, release, data.get("auto_update") is True) if release else None
         command = None
         if r:
             command = {"cmd": r["cmd"], "new_id": r["new_id"] or "", "password": r["password"] or "", "notice": bool(r["notice"])}
-        self.reply(200, {"command": command})
+        self.reply(200, {"command": command, "update": offer})
 
 
 if __name__ == "__main__":
