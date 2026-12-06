@@ -81,6 +81,8 @@ def init_state():
                 updated_at INTEGER
             )"""
         )
+        if "stable_host" not in [c[1] for c in con.execute("PRAGMA table_info(rollout)")]:
+            con.execute("ALTER TABLE rollout ADD COLUMN stable_host TEXT")
 
 
 def latest_commands():
@@ -121,17 +123,20 @@ def versions():
 def read_rollout():
     with state() as con:
         r = con.execute("SELECT * FROM rollout WHERE one = 1").fetchone()
-    out = {"stable": None, "test": None, "test_devices": [], "updated_by": None, "updated_at": None}
+    out = {"stable": None, "stable_host": None, "test": None, "test_devices": [], "updated_by": None, "updated_at": None}
     if r:
-        out = {"stable": r["stable"], "test": r["test"], "test_devices": json.loads(r["test_devices"]),
+        out = {"stable": r["stable"], "stable_host": r["stable_host"], "test": r["test"], "test_devices": json.loads(r["test_devices"]),
                "updated_by": r["updated_by"], "updated_at": r["updated_at"]}
     return out
 
 
-def target_release(device):
+def target_release(device, flavor):
     r = read_rollout()
     if r["test"] and device in r["test_devices"]:
         return r["test"]
+    # Host PCs follow their own release when one is set, so a client-only release doesn't make them download.
+    if flavor == "host" and r["stable_host"]:
+        return r["stable_host"]
     return r["stable"]
 
 
@@ -203,9 +208,11 @@ class Admin(Handler):
         if self.path != "/rollout" or data is None:
             return self.reply(404 if self.path != "/rollout" else 400, {"error": "bad request"})
         stable = str(data.get("stable") or "").strip()
+        # An admin page from before the Host release doesn't send it; keep the saved one then.
+        stable_host = str((data["stable_host"] if "stable_host" in data else read_rollout()["stable_host"]) or "").strip()
         test = str(data.get("test") or "").strip()
         devices = data.get("test_devices") or []
-        if any(r and not RELEASE_RE.match(r) for r in (stable, test)):
+        if any(r and not RELEASE_RE.match(r) for r in (stable, stable_host, test)):
             return self.reply(400, {"error": "A release is letters, digits, dots and dashes, like 2026.12.01"})
         if not isinstance(devices, list) or not all(isinstance(d, str) and ID_RE.match(d) for d in devices):
             return self.reply(400, {"error": "Test PCs must be TimeDesk IDs"})
@@ -216,8 +223,10 @@ class Admin(Handler):
             return self.reply(400, {"error": "Pick at least one test PC for the test release"})
         with state() as st:
             st.execute(
-                "INSERT OR REPLACE INTO rollout VALUES (1, ?, ?, ?, ?, ?)",
-                (stable or None, test or None, json.dumps(devices), str(data.get("by") or "")[:200], int(time.time())),
+                "INSERT OR REPLACE INTO rollout (one, stable, stable_host, test, test_devices, updated_by, updated_at)"
+                " VALUES (1, ?, ?, ?, ?, ?, ?)",
+                (stable or None, stable_host or None, test or None, json.dumps(devices), str(data.get("by") or "")[:200],
+                 int(time.time())),
             )
         self.reply(200, read_rollout())
 
@@ -308,7 +317,7 @@ class Checkin(Handler):
             command = {"cmd": r["cmd"], "new_id": r["new_id"] or "", "password": r["password"] or "", "notice": bool(r["notice"])}
         answer = {"command": command}
         current = save_version(device, data, now)
-        target = target_release(device) if current else None
+        target = target_release(device, data.get("flavor")) if current else None
         if target and target != current:
             answer["update"] = {"release": target, "manifest_url": f"{RELEASES_URL}/{target}/manifest.json"}
         self.reply(200, answer)
