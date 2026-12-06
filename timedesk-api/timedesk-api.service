@@ -1,0 +1,11 @@
+[Unit]
+Description=TimeDesk device API
+After=network.target
+[Service]
+ExecStart=/usr/bin/python3 /opt/timedesk-api/api.py
+DynamicUser=yes
+StateDirectory=timedesk-api
+StateDirectoryMode=0700
+Restart=always
+[Install]
+WantedBy=multi-user.target
