@@ -21,3 +21,7 @@ curl -s 127.0.0.1:8080/rollout
 ```
 
 `timedesk-api.service` goes in `/etc/systemd/system/` (then `sudo systemctl daemon-reload`); it only changes when the service setup does.
+
+## Test
+
+`python3 timedesk-api/test_api.py` (needs `python3-nacl`).
