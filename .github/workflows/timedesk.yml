@@ -6,6 +6,8 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
+    # timedesk-api is deployed by hand (timedesk-api/README.md); it doesn't need hbbs/hbbr rebuilt.
+    paths-ignore: ['timedesk-api/**']
 
 permissions:
   contents: write
